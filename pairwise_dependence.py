@@ -984,3 +984,152 @@ def surface_dependence(a: pd.DataFrame,b: pd.DataFrame,columns_a: Sequence[str] 
         scores_a=pd.DataFrame(xs,index=aa.index,columns=labels),scores_b=pd.DataFrame(ys,index=bb.index,columns=labels),
         mean_a=pd.Series(mx,index=ca),mean_b=pd.Series(my,index=cb),scale_a=pd.Series(sx,index=ca),scale_b=pd.Series(sy,index=cb),
         train_end=aa.index[nt-1],n_train=nt,n_test=len(aa)-nt,ridge=ridge)
+
+
+def run_pairwise_analysis(asset_a, asset_b, features=None, *, pair_mode='matched', feature_pairs=None,
+    methods=METHODS, matrix_methods=('pearson','spearman'), n_boot=199, n_shift=199,
+    block_length=20, min_shift=None, confidence=.95, correction='fdr_by', k=5, seed=42,
+    min_n=60, iv_change='difference', max_gap_days=7, nonlinear_inference=False,
+    matrix_tests=False, hac_matrix=True, hac_lags=20, partial_hac_lags=10, diagnostic_lag=10,
+    max_lag=10, granger_lags=5, quantiles=(.90,.95,.975), windows=(21,63,126,252),
+    ewma_decay=.94, ewma_warmup=30, train_fraction=.70, train_end=None, ridge=.10,
+    n_components=3, cca_include_spot=False, run_dcc=True, cointegration=False,
+    innovation_copula=False, show=True, plots=True, plot_features=None):
+    """Run all selected pairwise analyses on canonical level data."""
+    from itertools import product
+    import matplotlib.pyplot as plt
+    settings={k:v for k,v in locals().copy().items() if k not in ('asset_a','asset_b','product','plt')}
+    if any(not isinstance(d,pd.DataFrame) or d.columns.has_duplicates for d in (asset_a,asset_b)): raise ValueError('Use DataFrames with unique columns')
+    cols=[c for c in DEFAULT_COLUMNS if c in asset_a and c in asset_b] if features is None else ([features] if isinstance(features,str) else list(features))
+    if not cols or len(set(cols))!=len(cols) or any(c not in asset_a or c not in asset_b for c in cols): raise ValueError('Invalid features')
+    if pair_mode not in ('matched','all'): raise ValueError('Invalid pair_mode')
+    methods=(methods,) if isinstance(methods,str) else tuple(methods)
+    matrix_methods=(matrix_methods,) if isinstance(matrix_methods,str) else tuple(matrix_methods)
+    if not methods or not set(methods+matrix_methods)<=set(METHODS) or len(set(methods))!=len(methods) or len(set(matrix_methods))!=len(matrix_methods): raise ValueError('Invalid methods')
+    if not 0<confidence<1 or not 0<train_fraction<1 or n_boot<20 or n_shift<0 or min_n<30 or block_length<2: raise ValueError('Invalid settings')
+    min_shift=block_length if min_shift is None else min_shift
+    if min_shift<1 or ridge<=0 or n_components<1 or k<1 or hac_lags<0 or partial_hac_lags<0: raise ValueError('Invalid settings')
+    adjust_pvalues([.5],correction,alpha=1-confidence)
+    pairs=([(c,c) for c in cols] if pair_mode=='matched' else list(product(cols,cols))) if feature_pairs is None else list(map(tuple,feature_pairs))
+    if not pairs or len(set(pairs))!=len(pairs) or any(len(p)!=2 or not set(p)<=set(cols) for p in pairs): raise ValueError('Invalid pairs')
+    plot_set=set(cols) if plot_features is None else ({plot_features} if isinstance(plot_features,str) else set(plot_features))
+    if not plot_set<=set(cols): raise ValueError('Invalid plot_features')
+    issues=[]
+    def note(scope,name,msg,kind='warning'): issues.append(dict(scope=scope,analysis=name,kind=kind,message=str(msg)))
+    def attempt(scope,name,fn,*args,**kw):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            try: value=fn(*args,**kw)
+            except (ValueError,RuntimeError,np.linalg.LinAlgError,FloatingPointError,ZeroDivisionError) as e: note(scope,name,e,'error'); value=None
+        for w in dict.fromkeys(str(w.message) for w in caught): note(scope,name,w)
+        return value
+    def gaps(df,scope,name):
+        valid=df.replace([np.inf,-np.inf],np.nan).notna().all(axis=1).to_numpy(); ids=np.flatnonzero(valid)
+        if len(ids) and not valid[ids[0]:ids[-1]+1].all(): note(scope,name,'Internal missing rows may compress trading-session lags')
+    def split(idx):
+        if len(idx)<2: raise ValueError('Insufficient dates')
+        return train_end if train_end is not None else idx[max(1,min(len(idx)-1,int(train_fraction*len(idx))))-1]
+    if features is None and len(cols)<len(DEFAULT_COLUMNS): note('global','features','Unavailable canonical features omitted')
+    if not nonlinear_inference: note('global','configuration','Nonlinear resampling disabled')
+    if not matrix_tests: note('global','configuration','Matrix shift tests disabled')
+    needed=cols+(['SPOT'] if 'SPOT' not in cols and 'SPOT' in asset_a and 'SPOT' in asset_b else [])
+    al,bl=prepare_pair(asset_a[needed],asset_b[needed],mode='levels')
+    a,b=prepare_pair(asset_a[needed],asset_b[needed],iv_change=iv_change,max_gap_days=max_gap_days)
+    settings.update(min_shift=min_shift,methods=methods,matrix_methods=matrix_methods)
+    out=dict(features=cols,feature_pairs=pairs,settings=settings,data=dict(a=a,b=b,a_level=al,b_level=bl),quality={},stationarity={},matrices={},pairs={},tables={},figures={},cca=None)
+    t=out['tables']; mats=out['matrices']
+    for tag,raw,lev,chg in [('A',asset_a,al,a),('B',asset_b,bl,b)]:
+        out['quality'][tag]=data_quality(raw[cols])
+        for mode,df in [('levels',lev),('changes',chg)]:
+            for c in cols: gaps(df[[c]],f'{tag}.{c}',mode)
+            out['stationarity'][tag,mode]=attempt(tag,mode,stationarity_report,df[cols],lags=diagnostic_lag,alpha=1-confidence)
+    gaps(pd.concat([a[cols],b[cols]],axis=1),'global','matrices')
+    for name in matrix_methods+('pearson_levels',)+(('pearson_hac',) if hac_matrix else ()):
+        lev=name=='pearson_levels'; hac=name=='pearson_hac'
+        mat=mats[name]=attempt('global',name,cross_asset_matrix,al if lev else a,bl if lev else b,method='pearson' if lev or hac else name,columns_a=cols,columns_b=cols,min_n=min_n,common_sample=True,n_shift=n_shift if matrix_tests and not (lev or hac) else 0,min_shift=min_shift,correction=correction,k=k,seed=seed,p_method='none' if lev else ('hac' if hac else 'shift'),hac_lags=hac_lags)
+        if mat is not None:
+            adj=adjust_pvalues(mat['long'].p_raw,correction,alpha=1-confidence)
+            for key in ('p_adjusted','reject'):
+                mat['long'][key]=adj[key]; mat[key]=mat['long'].pivot(index='feature_a',columns='feature_b',values=key).reindex(index=cols,columns=cols)
+    cc=[c for c in cols if cca_include_spot or c!='SPOT']
+    if cc:
+        idx=pd.concat([a[cc],b[cc]],axis=1).replace([np.inf,-np.inf],np.nan).dropna().index
+        out['cca']=attempt('global','CCA/RV',lambda:surface_dependence(a,b,columns_a=cc,columns_b=cc,train_end=split(idx),ridge=ridge,n_components=min(n_components,len(cc))))
+    controls=pd.DataFrame({'return_A':a.SPOT,'return_B':b.SPOT}) if 'SPOT' in a and 'SPOT' in b else None
+    infer=tuple(m for m in methods if nonlinear_inference or m in ('pearson','spearman','kendall'))
+    boot=dict(n_boot=n_boot,block_length=block_length,confidence=confidence,seed=seed)
+    shift=dict(n_shift=n_shift,min_shift=min_shift,correction=correction)
+    for i,(ca,cb) in enumerate(pairs,1):
+        scope=f'{ca} vs {cb}'; x,y=a[ca],b[cb]; res=out['pairs'][ca,cb]={}
+        if show: print(f'[{i}/{len(pairs)}] {scope}')
+        gaps(pd.concat([x,y],axis=1),scope,'time_series')
+        sample=attempt(scope,'sample',pair_sample,x,y,min_n=min_n)
+        if sample is None: continue
+        res['sample']=dict(n=len(sample),start=sample.index[0],end=sample.index[-1],train_end=split(sample.index))
+        def run(name,fn,*args,**kw): res[name]=attempt(scope,name,fn,x,y,*args,**kw)
+        run('static',dependence_measures,methods=methods,k=k,seed=seed)
+        if infer: run('inference',dependence_inference,methods=infer,k=k,**boot,**shift)
+        run('hac',pearson_hac_test,hac_lags=hac_lags,confidence=confidence)
+        run('tail',tail_dependence,quantiles=quantiles,**boot)
+        run('copulas',fit_copulas)
+        if controls is not None:
+            gaps(pd.concat([x,y,controls],axis=1),scope,'spot_controls')
+            if (ca,cb)!=('SPOT','SPOT'): run('comparison_to_spot',compare_correlations,a.SPOT,b.SPOT,**boot)
+            if 'SPOT' not in (ca,cb): run('partial',partial_dependence,controls,hac_lags=partial_hac_lags,**boot)
+        run('lead_lag',lead_lag_dependence,max_lag=max_lag,seed=seed,**shift)
+        run('var',var_granger,max_lag=max_lag,criterion='bic')
+        run('hac_granger',hac_granger,lags=granger_lags,hac_lags=diagnostic_lag)
+        for tab,pcol,method in [(res.get('lead_lag'),'p_shift',correction),(res['var']['tests'] if res.get('var') is not None else None,'p_raw','holm'),(res.get('hac_granger'),'p_raw','holm')]:
+            if tab is not None:
+                adj=adjust_pvalues(tab[pcol],method,alpha=1-confidence); tab['p_adjusted']=adj.p_adjusted; tab['reject']=adj.reject
+        if cointegration:
+            gaps(pd.concat([al[ca],bl[cb]],axis=1),scope,'cointegration')
+            res['cointegration']=attempt(scope,'cointegration',cointegration_test,al[ca],bl[cb])
+        run('rolling',rolling_dependence,windows=windows)
+        run('ewma',ewma_dependence,decay=ewma_decay,warmup=ewma_warmup)
+        if run_dcc:
+            run('dcc',dcc_garch,train_end=res['sample']['train_end'],diagnostic_lag=diagnostic_lag)
+            if innovation_copula and res.get('dcc') is not None:
+                z=res['dcc']['path'].query("sample == 'test'"); res['innovation_copula']=attempt(scope,'innovation_copula',fit_copulas,z.z_x,z.z_y)
+    def stack(name,extract=lambda v:v):
+        parts={}
+        for pair,res in out['pairs'].items():
+            if res.get(name) is None: continue
+            v=extract(res[name]); parts[pair]=pd.DataFrame([v]) if isinstance(v,dict) else (v.to_frame().T if isinstance(v,pd.Series) else v)
+        return pd.concat(parts,names=['feature_a','feature_b']) if parts else pd.DataFrame()
+    t['quality']=pd.concat(out['quality'],names=['asset'])
+    diag={p:v for p,v in out['stationarity'].items() if v is not None}; t['stationarity']=pd.concat(diag,names=['asset','mode']) if diag else pd.DataFrame()
+    for name in ('sample','static','inference','hac','comparison_to_spot','tail','copulas','lead_lag','hac_granger','cointegration','innovation_copula','rolling','ewma'): t[name]=stack(name)
+    t['partial']=stack('partial',lambda v:{k:x for k,x in v.items() if k!='model'})
+    t['var_summary']=stack('var',lambda v:{k:v[k] for k in ('selected_lag','fitted_lag','stable','whiteness_p','n')})
+    t['var_tests']=stack('var',lambda v:v['tests'])
+    for name in ('garch_params','dcc_params','diagnostics','score_summary','path'): t['dcc_'+name]=stack('dcc',lambda v:v[name])
+    for name,pcol in dict(inference='p_shift',hac='p_hac',comparison_to_spot='p_bootstrap',partial='p_hac',lead_lag='p_shift',var_tests='p_raw',hac_granger='p_raw',cointegration='p_value').items():
+        if pcol in t[name]:
+            adj=adjust_pvalues(t[name][pcol].reset_index(drop=True),correction,alpha=1-confidence)
+            t[name]['p_adjusted_all_pairs']=adj.p_adjusted.to_numpy(); t[name]['reject_all_pairs']=pd.array(adj.reject,dtype='boolean')
+    t['static_summary']=t['static'].estimate.unstack(level=-1) if not t['static'].empty else pd.DataFrame()
+    if out['cca'] is not None:
+        for name in ('canonical_corr','rv','weights_a','weights_b','scores_a','scores_b'): t['cca_'+name]=out['cca'][name]
+    t['issues']=pd.DataFrame(issues,columns=['scope','analysis','kind','message'])
+    if show:
+        from IPython.display import display,Markdown
+        for name in ['static_summary']+[n for n in t if n not in ('static_summary','static','rolling','ewma','dcc_path','cca_scores_a','cca_scores_b')]:
+            if not t[name].empty: display(Markdown('### '+name.replace('_',' ').title()),t[name])
+        for name,mat in mats.items():
+            if mat is not None:
+                display(Markdown('### '+name+' matrix'),mat['estimate'])
+                if mat['p_raw'].notna().any().any(): display(mat['p_raw'],mat['p_adjusted'],mat['reject'])
+    def savefig(key,ax):
+        out['figures'][key]=ax.figure
+        if show: plt.show()
+        else: plt.close(ax.figure)
+    if plots:
+        for name,mat in mats.items():
+            if mat is not None: savefig(('matrix',name),plot_dependence_matrix(mat['estimate'],title=name,signed=name not in ('mutual_information','distance_correlation'),annotate=len(cols)<=6))
+        for pair,res in out['pairs'].items():
+            if not set(pair)<=plot_set: continue
+            if res.get('lead_lag') is not None:
+                ax=plot_lead_lag(res['lead_lag']); ax.set_title('Lead-lag: '+' vs '.join(pair)); savefig(('lead_lag',*pair),ax)
+            if res.get('rolling') is not None: savefig(('dynamic',*pair),plot_dynamic_dependence(res['rolling'],res.get('ewma'),res.get('dcc'),title='Dynamic: '+' vs '.join(pair)))
+    return out
