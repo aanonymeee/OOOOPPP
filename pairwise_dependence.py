@@ -1133,27 +1133,46 @@ def run_pairwise_analysis(asset_a, asset_b, features=None, *, pair_mode='matched
                 ax=plot_lead_lag(res['lead_lag']); ax.set_title('Lead-lag: '+' vs '.join(pair)); savefig(('lead_lag',*pair),ax)
             if res.get('rolling') is not None: savefig(('dynamic',*pair),plot_dynamic_dependence(res['rolling'],res.get('ewma'),res.get('dcc'),title='Dynamic: '+' vs '.join(pair)))
     return out
-results = dep.run_pairwise_analysis(
-    asset_a, asset_b,
-    features=['IV_1M','IV_3M','IV_12M','SMILE_3M','CURVE_3M']
-)
-results = dep.run_pairwise_analysis(
-    asset_a, asset_b,
-    features=['IV_1M','IV_3M','IV_12M','SMILE_3M','CURVE_3M']
-)
-results = dep.run_pairwise_analysis(
-    asset_a, asset_b,
-    nonlinear_inference=True,
-    matrix_methods=dep.METHODS,
-    matrix_tests=True
-)
-display(results['tables']['static_summary'])
-display(results['tables']['inference'])
-display(results['tables']['hac'])
-display(results['tables']['tail'])
-display(results['tables']['copulas'])
-display(results['tables']['partial'])
-display(results['tables']['var_tests'])
-display(results['tables']['dcc_dcc_params'])
-display(results['cca']['canonical_corr'])
-display(results['cca']['rv'])
+
+def regime_dynamic_dependence(results, regimes, features=None, *, test_only=True, plots=True):
+    """Align existing dynamic correlations with dated HMM state and stress."""
+    reg=regimes[['state','stress']].copy().sort_index()
+    if not isinstance(reg.index,pd.DatetimeIndex) or reg.index.has_duplicates or reg.index.hasnans: raise ValueError('Use unique dated HMM scores')
+    reg=reg.dropna()
+    if reg.empty or not reg.stress.between(0,1).all(): raise ValueError('Invalid or empty stress scores')
+    selected=set(results['features']) if features is None else ({features} if isinstance(features,str) else set(features))
+    if not selected or not selected<=set(results['features']): raise ValueError('Invalid features')
+    idx=results['data']['a'].index
+    if idx.tz!=reg.index.tz: raise ValueError('Use the same timestamp/timezone convention')
+    paths,figures,skipped={},{},{}
+    for pair,r in results['pairs'].items():
+        if not set(pair)<=selected: continue
+        parts=[]
+        if r.get('rolling') is not None: parts.append(r['rolling'])
+        if r.get('ewma') is not None: parts.append(r['ewma']['correlation'].rename('ewma'))
+        if r.get('dcc') is not None: parts.append(r['dcc']['path']['rho_dcc'])
+        if not parts or (test_only and 'sample' not in r): skipped[pair]='No dynamic results or train boundary'; continue
+        z=pd.concat(parts,axis=1).reindex(idx).join(reg).loc[reg.index.min():reg.index.max()]
+        if test_only: z=z.loc[z.index>pd.Timestamp(r['sample']['train_end'])]
+        cols=[c for c in z if c not in ('state','stress')]
+        if not (z[cols].notna().any(axis=1)&z.state.notna()).any(): skipped[pair]='No aligned evaluation dates'; continue
+        paths[pair]=z.rename_axis('date')
+        if plots:
+            fig,ax=plt.subplots(3,1,figsize=(12,7),sharex=True)
+            z[cols].plot(ax=ax[0],title=' vs '.join(pair)); ax[0].set(ylabel='Correlation',ylim=(-1.05,1.05))
+            z.stress.plot(ax=ax[1],color='tab:orange'); ax[1].set(ylabel='Stress',ylim=(0,1))
+            z.state.plot(ax=ax[2],drawstyle='steps-post'); ax[2].set(ylabel='State',yticks=sorted(reg.state.unique()))
+            fig.tight_layout(); figures[pair]=fig; plt.show()
+    if not paths: raise ValueError(f'No usable pairs: {skipped}')
+    panel=pd.concat(paths,names=['feature_a','feature_b','date'])
+    long=panel.reset_index().melt(id_vars=['feature_a','feature_b','date','state','stress'],var_name='method',value_name='rho').dropna(subset=['state','stress','rho'])
+    long['stress_band']=pd.cut(long.stress,[0,.25,.5,.75,1],include_lowest=True,labels=['0–0.25','0.25–0.50','0.50–0.75','0.75–1'])
+    def summarize(group):
+        return long.groupby(['feature_a','feature_b','method',group],observed=True).rho.agg(n='count',mean='mean',median='median',std='std')
+    return dict(panel=panel,paths=paths,by_state=summarize('state'),by_stress=summarize('stress_band'),figures=figures,skipped=skipped)
+# regime_results = dep.regime_dynamic_dependence(
+#     results, regimes,  #regime is a dataframe with columns date, state and stress
+#     features=['IV_1M', 'IV_3M', 'IV_12M'],
+#     test_only=True,
+#     plots=True
+# )
