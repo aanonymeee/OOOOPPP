@@ -1133,3 +1133,27 @@ def run_pairwise_analysis(asset_a, asset_b, features=None, *, pair_mode='matched
                 ax=plot_lead_lag(res['lead_lag']); ax.set_title('Lead-lag: '+' vs '.join(pair)); savefig(('lead_lag',*pair),ax)
             if res.get('rolling') is not None: savefig(('dynamic',*pair),plot_dynamic_dependence(res['rolling'],res.get('ewma'),res.get('dcc'),title='Dynamic: '+' vs '.join(pair)))
     return out
+results = dep.run_pairwise_analysis(
+    asset_a, asset_b,
+    features=['IV_1M','IV_3M','IV_12M','SMILE_3M','CURVE_3M']
+)
+results = dep.run_pairwise_analysis(
+    asset_a, asset_b,
+    features=['IV_1M','IV_3M','IV_12M','SMILE_3M','CURVE_3M']
+)
+results = dep.run_pairwise_analysis(
+    asset_a, asset_b,
+    nonlinear_inference=True,
+    matrix_methods=dep.METHODS,
+    matrix_tests=True
+)
+display(results['tables']['static_summary'])
+display(results['tables']['inference'])
+display(results['tables']['hac'])
+display(results['tables']['tail'])
+display(results['tables']['copulas'])
+display(results['tables']['partial'])
+display(results['tables']['var_tests'])
+display(results['tables']['dcc_dcc_params'])
+display(results['cca']['canonical_corr'])
+display(results['cca']['rv'])
