@@ -773,3 +773,105 @@ def regime_dynamic_dependence(results, regimes, features=None, *, test_only=True
     def summarize(group):
         return long.groupby(['feature_a','feature_b','method',group],observed=True).rho.agg(n='count',mean='mean',median='median',std='std')
     return dict(panel=panel,paths=paths,by_state=summarize('state'),by_stress=summarize('stress_band'),figures=figures,skipped=skipped)
+
+    if len(states)<2: note('global','bootstrap','Only one state available; no regime comparison possible')
+    if (evaluation.to_series().diff().dt.days>7).any(): note('global','calendar','Calendar gaps >7 days: inspect session continuity before block/HAC inference')
+    tables={name:[] for name in ('pair_coverage','static','tail_dependence','copulas','partial','cca','rv','regime_comparison','stress_analysis')}
+    def add(name,tab,**labels):
+        if tab is not None:
+            if isinstance(tab,dict): tab=pd.DataFrame([tab])
+            tables[name].append(tab.reset_index().assign(**labels) if not isinstance(tab.index,pd.RangeIndex) else tab.assign(**labels))
+    def save(key,fig):
+        fig.tight_layout(); figures[key]=fig
+        if show: plt.show()
+        plt.close(fig)
+    surface_cols=[c for c in cols if c!='SPOT']
+    if surface_cols:
+        for g,mask in groups.items():
+            for m in matrix_methods:
+                mat=attempt(g,m,cross_asset_matrix,a.loc[mask],b.loc[mask],method=m,columns_a=surface_cols,columns_b=surface_cols,min_n=min_n,common_sample=True,p_method='none',k=k,seed=seed)
+                if mat is not None: out['matrices'][g,m]=mat
+        if plots:
+            for m in matrix_methods:
+                available=[g for g in groups if (g,m) in out['matrices']]
+                if not available: continue
+                fig,axes=plt.subplots(1,len(available),figsize=(5*len(available),4.8),squeeze=False)
+                for g,ax in zip(available,axes.ravel()): plot_dependence_matrix(out['matrices'][g,m]['estimate'],title=f'{m} | {g}',signed=m not in ('mutual_information','distance_correlation'),ax=ax)
+                save(('matrices',m),fig)
+        if base_cca is None or list(base_cca['weights_a'].index)!=surface_cols or list(base_cca['weights_b'].index)!=surface_cols:
+            cfg=results.get('settings',{})
+            base_cca=attempt('global','CCA calibration',surface_dependence,results['data']['a'],results['data']['b'],columns_a=surface_cols,columns_b=surface_cols,train_end=pair_end,ridge=cfg.get('ridge',.1),n_components=min(cfg.get('n_components',3),len(surface_cols)))
+        if base_cca is not None:
+            sa=base_cca['scores_a'].reindex(evaluation); sb=base_cca['scores_b'].reindex(evaluation)
+            aa=(a[surface_cols]-base_cca['mean_a'])/base_cca['scale_a']; bb=(b[surface_cols]-base_cca['mean_b'])/base_cca['scale_b']
+            valid=np.isfinite(aa).all(axis=1)&np.isfinite(bb).all(axis=1)&np.isfinite(sa).all(axis=1)&np.isfinite(sb).all(axis=1)
+            for g,mask in groups.items():
+                ok=mask&valid; n=int(ok.sum()); u=aa.loc[ok].to_numpy(); v=bb.loc[ok].to_numpy()
+                for c in sa.columns: add('cca',dict(regime=g,component=c,estimate=sa.loc[ok,c].corr(sb.loc[ok,c]) if n>=min_n and sa.loc[ok,c].nunique()>1 and sb.loc[ok,c].nunique()>1 else np.nan,n=n))
+                rv=np.nan
+                if n>=min_n:
+                    u=u-u.mean(axis=0); v=v-v.mean(axis=0); den=np.linalg.norm(u.T@u,'fro')*np.linalg.norm(v.T@v,'fro')
+                    if den>0: rv=float(np.clip(np.linalg.norm(u.T@v,'fro')**2/den,0,1))
+                add('rv',dict(regime=g,estimate=rv,n=n))
+            out['settings']['cca_train_end']=base_cca['train_end']
+    controls=pd.DataFrame({'return_A':a.SPOT,'return_B':b.SPOT}) if 'SPOT' in a and 'SPOT' in b else None
+    paths={}; signed=tuple(m for m in methods if m in ('pearson','spearman','kendall'))
+    for (ca,cb),r in pairs.items():
+        labels=dict(feature_a=ca,feature_b=cb); scope=f'{ca} vs {cb}'; x=a[ca]; y=b[cb]
+        for g,mask in groups.items():
+            xy=pd.concat([x[mask].rename('X'),y[mask].rename('Y')],axis=1).replace([np.inf,-np.inf],np.nan).dropna(); n=len(xy)
+            add('pair_coverage',dict(regime=g,n=n,n_dates=int(mask.sum()),**labels))
+            if n<min_n or xy.nunique().min()<2:
+                note(f'{scope} | {g}','static','Insufficient or constant paired data'); continue
+            kw=dict(regime=g,**labels)
+            add('static',attempt(scope,g,dependence_measures,xy.X,xy.Y,methods=methods,k=k,seed=seed),**kw)
+            add('tail_dependence',attempt(scope,g,tail_dependence,xy.X,xy.Y,quantiles=quantiles,n_boot=0,seed=seed),**kw)
+            add('copulas',attempt(scope,g,fit_copulas,xy.X,xy.Y),**kw)
+            if controls is not None and 'SPOT' not in (ca,cb):
+                ctrl=controls.reindex(xy.index).replace([np.inf,-np.inf],np.nan).dropna()
+                if len(ctrl)>=min_n:
+                    p=attempt(scope,g,partial_dependence,xy.X.reindex(ctrl.index),xy.Y.reindex(ctrl.index),ctrl,n_boot=0)
+                    if p is not None: add('partial',{j:p[j] for j in ('partial_corr','beta_x','r2','n')},**kw)
+                else: note(f'{scope} | {g}','partial','Insufficient complete controls')
+        if signed and len(states)>1:
+            rows=_regime_bootstrap(x.to_numpy(float),y.to_numpy(float),reg.state.to_numpy(float),states,signed,min_n,n_boot,block_length,confidence,k,seed)
+            if rows: add('regime_comparison',pd.DataFrame(rows),**labels)
+        parts=[]
+        if r.get('rolling') is not None: parts.append(r['rolling'])
+        if r.get('ewma') is not None: parts.append(r['ewma']['correlation'].rename('ewma'))
+        if r.get('dcc') is not None: parts.append(r['dcc']['path']['rho_dcc'])
+        if not parts: note(scope,'dynamic','No dynamic estimates available'); continue
+        z=pd.concat(parts,axis=1).reindex(evaluation).join(reg); rho_cols=[c for c in z if c not in ('state','stress')]
+        paths[ca,cb]=z
+        for m in rho_cols:
+            fit=attempt(scope,m,_stress_regression,z[m],z.stress,min_n,hac_lags,confidence)
+            add('stress_analysis',fit,method=m,**labels)
+            if fit is not None and fit['status']!='ok': note(scope,m,fit['status'])
+        if plots and {ca,cb}<=plot_set:
+            fig,ax=plt.subplots(3,1,figsize=(12,7),sharex=True)
+            z[rho_cols].plot(ax=ax[0],title=scope); ax[0].set(ylabel='Correlation',ylim=(-1.05,1.05))
+            z.stress.plot(ax=ax[1],color='tab:orange'); ax[1].set(ylabel='Stress',ylim=(-.02,1.02))
+            z.state.plot(ax=ax[2],drawstyle='steps-post'); ax[2].set(ylabel='State',yticks=states)
+            save(('dynamic',ca,cb),fig)
+            fig,axes=plt.subplots(int(np.ceil(len(rho_cols)/2)),2,figsize=(10,3*int(np.ceil(len(rho_cols)/2))),squeeze=False)
+            for m,ax in zip(rho_cols,axes.ravel()):
+                q=z[[m,'stress']].dropna(); ax.scatter(q.stress,q[m],s=7,alpha=.25); ax.set(title=m,xlabel='Stress',ylabel='Correlation',xlim=(-.02,1.02),ylim=(-1.05,1.05))
+                if len(q)>=min_n and q.stress.nunique()>1:
+                    beta,alpha=np.polyfit(q.stress,q[m],1); xx=np.array([q.stress.min(),q.stress.max()]); ax.plot(xx,alpha+beta*xx,color='tab:red')
+            for ax in axes.ravel()[len(rho_cols):]: ax.set_visible(False)
+            save(('stress',ca,cb),fig)
+    for name,parts in tables.items(): out[name]=pd.concat(parts,ignore_index=True) if parts else pd.DataFrame()
+    for name,pcol in [('regime_comparison','p_bootstrap'),('stress_analysis','p_hac')]:
+        if pcol in out[name]:
+            adj=adjust_pvalues(out[name][pcol],correction,alpha=1-confidence); out[name]['p_adjusted']=adj.p_adjusted; out[name]['reject']=adj.reject
+    panel=pd.concat(paths,names=['feature_a','feature_b','date']) if paths else pd.DataFrame()
+    by_state=by_stress=pd.DataFrame()
+    if paths:
+        long=panel.reset_index().melt(id_vars=['feature_a','feature_b','date','state','stress'],var_name='method',value_name='rho').dropna(subset=['rho'])
+        long['stress_band']=pd.cut(long.stress,[0,.25,.5,.75,1],include_lowest=True,labels=['0–0.25','0.25–0.50','0.50–0.75','0.75–1'])
+        def summarize(group): return long.groupby(['feature_a','feature_b','method',group],observed=True).rho.agg(n='count',mean='mean',median='median',std='std')
+        by_state=summarize('state'); by_stress=summarize('stress_band')
+    out['dynamic']=dict(paths=paths,panel=panel,by_state=by_state,by_stress=by_stress)
+    out['issues']=pd.DataFrame(issues,columns=['scope','analysis','message'])
+    return out
+
