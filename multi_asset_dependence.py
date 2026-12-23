@@ -13,33 +13,93 @@ from sklearn.covariance import LedoitWolf, OAS, GraphicalLasso
 import pairwise_dependence as dep
 
 
-def prepare_multi_assets(assets, features=None, *, iv_change='difference', max_gap_days=7, input_mode='levels'):
-    """Canonical dated asset frames; intersect ALL calendars before differencing.
-    input_mode='changes' accepts already synchronized changes; never difference twice.
-    """
-    if max_gap_days is not None and max_gap_days<1: raise ValueError('max_gap_days must be positive')
-    if len(assets)<3: raise ValueError('Supply at least three assets')
-    if any(not isinstance(k,str) or not k for k in assets): raise ValueError('Use nonempty string asset names')
-    if input_mode not in ('levels','changes'): raise ValueError('Invalid input_mode')
-    cols=[c for c in dep.SURFACE_COLUMNS if all(c in a for a in assets.values())] if features is None else ([features] if isinstance(features,str) else list(features))
-    if not cols or len(set(cols))!=len(cols) or not set(cols)<=set(dep.DEFAULT_COLUMNS): raise ValueError('Supply unique canonical features')
-    raw={}
-    for name,a in assets.items():
-        if input_mode=='levels': raw[name]=dep.standardize_asset(a,date_col=None,required=cols)
-        else:
-            if not isinstance(a.index,pd.DatetimeIndex) or a.index.has_duplicates or a.index.hasnans: raise ValueError('Unique dated input required')
-            raw[name]=a[cols].astype(float).sort_index().replace([np.inf,-np.inf],np.nan)
-    idx=next(iter(raw.values())).index
+# def prepare_multi_assets(assets, features=None, *, iv_change='difference', max_gap_days=7, input_mode='levels'):
+#     """Canonical dated asset frames; intersect ALL calendars before differencing.
+#     input_mode='changes' accepts already synchronized changes; never difference twice.
+#     """
+#     if max_gap_days is not None and max_gap_days<1: raise ValueError('max_gap_days must be positive')
+#     if len(assets)<3: raise ValueError('Supply at least three assets')
+#     if any(not isinstance(k,str) or not k for k in assets): raise ValueError('Use nonempty string asset names')
+#     if input_mode not in ('levels','changes'): raise ValueError('Invalid input_mode')
+#     cols=[c for c in dep.SURFACE_COLUMNS if all(c in a for a in assets.values())] if features is None else ([features] if isinstance(features,str) else list(features))
+#     if not cols or len(set(cols))!=len(cols) or not set(cols)<=set(dep.DEFAULT_COLUMNS): raise ValueError('Supply unique canonical features')
+#     raw={}
+#     for name,a in assets.items():
+#         if input_mode=='levels': raw[name]=dep.standardize_asset(a,date_col=None,required=cols)
+#         else:
+#             if not isinstance(a.index,pd.DatetimeIndex) or a.index.has_duplicates or a.index.hasnans: raise ValueError('Unique dated input required')
+#             raw[name]=a[cols].astype(float).sort_index().replace([np.inf,-np.inf],np.nan)
+#     idx=next(iter(raw.values())).index
+#     for a in raw.values():
+#         if a.index.tz!=idx.tz: raise ValueError('Normalize information timestamps first')
+#         idx=idx.intersection(a.index)
+#     idx=idx.sort_values()
+#     if len(idx)<3: raise ValueError('Insufficient shared dates')
+#     aligned={k:a.reindex(idx) for k,a in raw.items()}
+#     changes={k:dep.prepare_pair(a,a,iv_change=iv_change,max_gap_days=max_gap_days)[0] if input_mode=='levels' else a.copy() for k,a in aligned.items()}
+#     panel=pd.concat(changes,axis=1,names=['asset','feature']).rename_axis('date')
+#     quality=pd.DataFrame({'original_rows':{k:len(a) for k,a in raw.items()},'shared_rows':len(idx),'complete_asset_rows':{k:int(a.notna().all(axis=1).sum()) for k,a in changes.items()}})
+#     return dict(panel=panel,assets=changes,features=cols,quality=quality,complete=panel.notna().all(axis=1))
+
+def prepare_multi_assets(assets, features=None, *,
+                         iv_change='difference',
+                         max_gap_days=7,
+                         input_mode='levels'):
+
+    cols = list(dep.SURFACE_COLUMNS) if features is None else (
+        [features] if isinstance(features, str) else list(features)
+    )
+
+    raw = {}
+
+    for name, df in assets.items():
+        a = df.copy()
+
+        if 'Date' in a.columns:
+            a = a.set_index('Date')
+
+        a.index = pd.to_datetime(a.index)
+        a = a.sort_index()
+        a = a[cols].astype(float)
+        raw[name] = a.replace([np.inf, -np.inf], np.nan)
+
+    idx = next(iter(raw.values())).index
+
     for a in raw.values():
-        if a.index.tz!=idx.tz: raise ValueError('Normalize information timestamps first')
-        idx=idx.intersection(a.index)
-    idx=idx.sort_values()
-    if len(idx)<3: raise ValueError('Insufficient shared dates')
-    aligned={k:a.reindex(idx) for k,a in raw.items()}
-    changes={k:dep.prepare_pair(a,a,iv_change=iv_change,max_gap_days=max_gap_days)[0] if input_mode=='levels' else a.copy() for k,a in aligned.items()}
-    panel=pd.concat(changes,axis=1,names=['asset','feature']).rename_axis('date')
-    quality=pd.DataFrame({'original_rows':{k:len(a) for k,a in raw.items()},'shared_rows':len(idx),'complete_asset_rows':{k:int(a.notna().all(axis=1).sum()) for k,a in changes.items()}})
-    return dict(panel=panel,assets=changes,features=cols,quality=quality,complete=panel.notna().all(axis=1))
+        idx = idx.intersection(a.index)
+
+    idx = idx.sort_values()
+
+    aligned = {k: a.reindex(idx) for k, a in raw.items()}
+
+    changes = {
+        k: dep.prepare_pair(
+            a, a,
+            iv_change=iv_change,
+            max_gap_days=max_gap_days
+        )[0] if input_mode == 'levels' else a.copy()
+        for k, a in aligned.items()
+    }
+
+    panel = pd.concat(changes, axis=1, names=['asset', 'feature'])
+    panel = panel.rename_axis('date')
+
+    quality = pd.DataFrame({
+        'original_rows': {k: len(a) for k, a in raw.items()},
+        'shared_rows': len(idx),
+        'complete_asset_rows': {
+            k: int(a.notna().all(axis=1).sum())
+            for k, a in changes.items()
+        }
+    })
+
+    return dict(
+        panel=panel,
+        assets=changes,
+        features=cols,
+        quality=quality,
+        complete=panel.notna().all(axis=1)
+    )
 
 
 def _split(panel, train_end=None, train_fraction=.7):
